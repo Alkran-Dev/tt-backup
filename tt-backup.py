@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Interface graphique de sauvegarde avec rsync."""
+"""Interface graphique de sauvegarde avec rsync et vérification facultative."""
 
 from __future__ import annotations
 
@@ -37,8 +37,13 @@ CONFIG_PATH = script_directory() / CONFIG_FILENAME
 
 
 def load_config() -> dict:
-    """Charge la configuration, ou retourne des valeurs par défaut."""
-    default = {"sources": [], "destination": ""}
+    """Charge la configuration ou retourne les valeurs par défaut."""
+    default = {
+        "sources": [],
+        "destination": "",
+        "verify_after_backup": False,
+        "verification_method": "size_date",
+    }
 
     if not CONFIG_PATH.exists():
         return default
@@ -46,17 +51,43 @@ def load_config() -> dict:
     try:
         with CONFIG_PATH.open("r", encoding="utf-8") as config_file:
             data = json.load(config_file)
+
+        if not isinstance(data, dict):
+            return default
+
+        method = data.get("verification_method", "size_date")
+        if method not in ("size_date", "checksum"):
+            method = "size_date"
+
+        sources = data.get("sources", [])
+        if not isinstance(sources, list):
+            sources = []
+
         return {
-            "sources": data.get("sources", []),
+            "sources": sources,
             "destination": data.get("destination", ""),
+            "verify_after_backup": bool(
+                data.get("verify_after_backup", False)
+            ),
+            "verification_method": method,
         }
     except (OSError, json.JSONDecodeError, AttributeError):
         return default
 
 
-def save_config(sources: list[str], destination: str) -> None:
+def save_config(
+    sources: list[str],
+    destination: str,
+    verify_after_backup: bool,
+    verification_method: str,
+) -> None:
     """Enregistre la configuration à côté du script."""
-    data = {"sources": sources, "destination": destination}
+    data = {
+        "sources": sources,
+        "destination": destination,
+        "verify_after_backup": verify_after_backup,
+        "verification_method": verification_method,
+    }
     temporary_path = CONFIG_PATH.with_suffix(".tmp")
 
     with temporary_path.open("w", encoding="utf-8") as config_file:
@@ -112,8 +143,8 @@ class BackupApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(APP_NAME)
-        self.root.geometry("760x590")
-        self.root.minsize(650, 500)
+        self.root.geometry("780x660")
+        self.root.minsize(680, 560)
 
         config = load_config()
         self.sources: list[str] = [
@@ -126,9 +157,18 @@ class BackupApp:
         self.events: queue.Queue = queue.Queue()
         self.backup_running = False
 
+        self.verify_var = tk.BooleanVar(
+            value=config.get("verify_after_backup", False)
+        )
+        self.verification_method_var = tk.StringVar(
+            value=config.get("verification_method", "size_date")
+        )
+
         self._build_interface()
         self._refresh_sources()
         self.destination_var.set(self.destination)
+        self._update_verification_controls()
+
         self.root.after(100, self._process_events)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -148,7 +188,7 @@ class BackupApp:
         self.source_list = tk.Listbox(
             list_frame,
             selectmode=tk.EXTENDED,
-            height=9,
+            height=8,
             activestyle="dotbox",
         )
         self.source_list.pack(side="left", fill="both", expand=True)
@@ -162,7 +202,7 @@ class BackupApp:
         self.source_list.configure(yscrollcommand=scrollbar.set)
 
         source_buttons = ttk.Frame(main)
-        source_buttons.pack(fill="x", pady=(0, 14))
+        source_buttons.pack(fill="x", pady=(0, 12))
 
         ttk.Button(
             source_buttons,
@@ -181,7 +221,7 @@ class BackupApp:
             text="Destination",
             padding=8,
         )
-        destination_frame.pack(fill="x", pady=(0, 14))
+        destination_frame.pack(fill="x", pady=(0, 12))
 
         self.destination_var = tk.StringVar()
         ttk.Entry(
@@ -194,6 +234,51 @@ class BackupApp:
             text="Choisir…",
             command=self._choose_destination,
         ).pack(side="left", padx=(8, 0))
+
+        verification_frame = ttk.LabelFrame(
+            main,
+            text="Vérification après la sauvegarde",
+            padding=8,
+        )
+        verification_frame.pack(fill="x", pady=(0, 12))
+
+        self.verify_checkbox = ttk.Checkbutton(
+            verification_frame,
+            text="Vérifier que les fichiers ont été correctement copiés",
+            variable=self.verify_var,
+            command=self._on_verification_option_changed,
+        )
+        self.verify_checkbox.pack(anchor="w")
+
+        method_frame = ttk.Frame(verification_frame)
+        method_frame.pack(fill="x", pady=(6, 0))
+
+        ttk.Label(method_frame, text="Méthode :").pack(side="left")
+
+        self.verification_method_combo = ttk.Combobox(
+            method_frame,
+            textvariable=self.verification_method_var,
+            state="readonly",
+            values=("Taille et date (rapide)", "Checksum (plus lent)"),
+            width=28,
+        )
+        self.verification_method_combo.pack(side="left", padx=(8, 0))
+        self.verification_method_combo.current(
+            1 if self.verification_method_var.get() == "checksum" else 0
+        )
+        self.verification_method_combo.bind(
+            "<<ComboboxSelected>>",
+            self._on_verification_method_changed,
+        )
+
+        ttk.Label(
+            verification_frame,
+            text=(
+                "Taille et date compare les métadonnées. "
+                "Checksum compare le contenu des fichiers."
+            ),
+            wraplength=700,
+        ).pack(anchor="w", pady=(6, 0))
 
         progress_frame = ttk.LabelFrame(
             main,
@@ -238,6 +323,22 @@ class BackupApp:
         )
         self.start_button.pack(anchor="e", pady=(12, 0))
 
+    def _update_verification_controls(self) -> None:
+        state = "readonly" if self.verify_var.get() else "disabled"
+        self.verification_method_combo.configure(state=state)
+
+    def _on_verification_option_changed(self) -> None:
+        self._update_verification_controls()
+        self._persist_config()
+
+    def _on_verification_method_changed(self, _event=None) -> None:
+        self.verification_method_var.set(
+            "checksum"
+            if self.verification_method_combo.current() == 1
+            else "size_date"
+        )
+        self._persist_config()
+
     def _refresh_sources(self) -> None:
         self.source_list.delete(0, tk.END)
         for source in self.sources:
@@ -245,8 +346,17 @@ class BackupApp:
 
     def _persist_config(self) -> None:
         self.destination = self.destination_var.get().strip()
+        method = self.verification_method_var.get()
+        if method not in ("size_date", "checksum"):
+            method = "size_date"
+
         try:
-            save_config(self.sources, self.destination)
+            save_config(
+                self.sources,
+                self.destination,
+                self.verify_var.get(),
+                method,
+            )
         except OSError as exc:
             messagebox.showerror(
                 "Erreur de configuration",
@@ -348,12 +458,23 @@ class BackupApp:
 
         worker = threading.Thread(
             target=self._backup_worker,
-            args=(list(self.sources), self.destination),
+            args=(
+                list(self.sources),
+                self.destination,
+                self.verify_var.get(),
+                self.verification_method_var.get(),
+            ),
             daemon=True,
         )
         worker.start()
 
-    def _backup_worker(self, sources: list[str], destination: str) -> None:
+    def _backup_worker(
+        self,
+        sources: list[str],
+        destination: str,
+        verify_after_backup: bool,
+        verification_method: str,
+    ) -> None:
         start_time = time.time()
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         backup_root = Path(destination) / timestamp
@@ -361,7 +482,6 @@ class BackupApp:
         errors: list[str] = []
         error_details: list[str] = []
         source_results: list[dict] = []
-        completed_sources = 0
         total_sources = len(sources)
         total_files = 0
         total_dirs = 0
@@ -390,7 +510,23 @@ class BackupApp:
                 message = f"Impossible de créer {target_path} : {exc}"
                 errors.append(message)
                 error_details.append(message)
-                completed_sources += 1
+                source_results.append({
+                    "source": str(source_path),
+                    "destination": str(target_path),
+                    "return_code": -1,
+                    "duration_seconds": 0,
+                    "files": 0,
+                    "directories": 0,
+                    "bytes": 0,
+                    "rsync_output": [message],
+                    "verification": {
+                        "enabled": verify_after_backup,
+                        "method": verification_method,
+                        "checked": 0,
+                        "different": 0,
+                        "return_code": None,
+                    },
+                })
                 continue
 
             self.events.put((
@@ -407,6 +543,8 @@ class BackupApp:
                 "--human-readable",
                 "--info=progress2",
                 "--stats",
+                "--itemize-changes",
+                "--out-format=%i|%n%L",
                 "--",
                 str(source_path) + os.sep,
                 str(target_path) + os.sep,
@@ -415,6 +553,10 @@ class BackupApp:
             source_start = time.time()
             source_output: list[str] = []
             source_percent = 0
+            return_code = -1
+            files = 0
+            dirs = 0
+            size = 0
 
             try:
                 process = subprocess.Popen(
@@ -430,8 +572,8 @@ class BackupApp:
                 assert process.stdout is not None
                 buffer = ""
 
-                # Lecture caractère par caractère pour suivre les retours
-                # chariot de la progression rsync.
+                # La progression de rsync peut être mise à jour avec des
+                # retours chariot plutôt qu'avec des retours à la ligne.
                 while True:
                     char = process.stdout.read(1)
 
@@ -475,7 +617,6 @@ class BackupApp:
                     source_output.append(buffer.strip())
 
                 return_code = process.wait()
-                duration = time.time() - source_start
                 output_text = "\n".join(source_output)
 
                 files = self._extract_stat(
@@ -516,18 +657,50 @@ class BackupApp:
                             "sans préciser de fichier dans sa sortie."
                         )
 
+                verification_result = {
+                    "enabled": verify_after_backup,
+                    "method": verification_method,
+                    "checked": 0,
+                    "different": 0,
+                    "return_code": None,
+                }
+
+                if verify_after_backup and return_code == 0:
+                    self.events.put((
+                        "verification",
+                        source_index,
+                        total_sources,
+                        source_path.name or str(source_path),
+                    ))
+
+                    (
+                        verification_result,
+                        verification_errors,
+                        verification_details,
+                    ) = self._verify_source(
+                        source_path,
+                        target_path,
+                        verification_method,
+                    )
+                    errors.extend(verification_errors)
+                    error_details.extend(verification_details)
+
                 source_results.append({
                     "source": str(source_path),
                     "destination": str(target_path),
                     "return_code": return_code,
-                    "duration_seconds": round(duration, 2),
+                    "duration_seconds": round(
+                        time.time() - source_start,
+                        2,
+                    ),
                     "files": files,
                     "directories": dirs,
                     "bytes": size,
+                    "rsync_output": source_output,
+                    "verification": verification_result,
                 })
 
-                completed_sources += 1
-                overall = completed_sources / total_sources * 100
+                overall = (source_index + 1) / total_sources * 100
                 self.events.put((
                     "progress",
                     source_index,
@@ -545,16 +718,27 @@ class BackupApp:
                     f"Erreur : {exc}\n"
                     f"{traceback.format_exc()}"
                 )
+                source_output.append(f"Erreur Python : {exc}")
                 source_results.append({
                     "source": str(source_path),
                     "destination": str(target_path),
-                    "return_code": -1,
-                    "duration_seconds": round(time.time() - source_start, 2),
-                    "files": 0,
-                    "directories": 0,
-                    "bytes": 0,
+                    "return_code": return_code,
+                    "duration_seconds": round(
+                        time.time() - source_start,
+                        2,
+                    ),
+                    "files": files,
+                    "directories": dirs,
+                    "bytes": size,
+                    "rsync_output": source_output,
+                    "verification": {
+                        "enabled": verify_after_backup,
+                        "method": verification_method,
+                        "checked": 0,
+                        "different": 0,
+                        "return_code": None,
+                    },
                 })
-                completed_sources += 1
 
         duration = time.time() - start_time
         report_path = backup_root / "rapport_sauvegarde.txt"
@@ -572,6 +756,8 @@ class BackupApp:
                 total_dirs=total_dirs,
                 total_size=total_size,
                 errors=errors,
+                verify_after_backup=verify_after_backup,
+                verification_method=verification_method,
             )
         except Exception as exc:
             errors.append(f"Impossible d'écrire le rapport : {exc}")
@@ -594,6 +780,117 @@ class BackupApp:
             total_size,
             errors,
         ))
+
+    @staticmethod
+    def _verify_source(
+        source_path: Path,
+        target_path: Path,
+        method: str,
+    ) -> tuple[dict, list[str], list[str]]:
+        """Compare la source et sa copie avec rsync en mode simulation."""
+        command = [
+            "rsync",
+            "-ani",
+            "--out-format=%i|%n",
+        ]
+
+        if method == "checksum":
+            command.append("--checksum")
+
+        command.extend([
+            "--",
+            str(source_path) + os.sep,
+            str(target_path) + os.sep,
+        ])
+
+        errors: list[str] = []
+        details: list[str] = []
+        differing_paths: list[str] = []
+
+        try:
+            process = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        except Exception as exc:
+            message = (
+                f"Vérification impossible pour {source_path} : {exc}"
+            )
+            errors.append(message)
+            details.append(
+                f"Vérification de : {source_path}\nErreur : {exc}"
+            )
+            return (
+                {
+                    "enabled": True,
+                    "method": method,
+                    "checked": 0,
+                    "different": 0,
+                    "return_code": -1,
+                },
+                errors,
+                details,
+            )
+
+        for line in process.stdout.splitlines():
+            if "|" not in line:
+                continue
+
+            item_status, relative_path = line.split("|", 1)
+            relative_path = relative_path.strip()
+
+            if item_status.strip():
+                differing_paths.append(relative_path)
+                details.append(
+                    f"Fichier différent ou manquant ({method}) : "
+                    f"{source_path.name}/{relative_path}"
+                )
+
+        if process.returncode != 0:
+            stderr_lines = [
+                line.strip()
+                for line in process.stderr.splitlines()
+                if line.strip()
+            ]
+            errors.append(
+                f"Échec de la vérification pour {source_path} "
+                f"(code rsync {process.returncode})."
+            )
+
+            if stderr_lines:
+                details.extend(
+                    f"Erreur de vérification pour {source_path} : {line}"
+                    for line in stderr_lines
+                )
+            else:
+                details.append(
+                    f"Vérification de : {source_path}\n"
+                    f"rsync s'est terminé avec le code "
+                    f"{process.returncode}."
+                )
+
+        if differing_paths:
+            errors.append(
+                f"{len(differing_paths)} fichier(s) différent(s) ou "
+                f"manquant(s) après vérification de {source_path}."
+            )
+
+        return (
+            {
+                "enabled": True,
+                "method": method,
+                "checked": len(differing_paths),
+                "different": len(differing_paths),
+                "return_code": process.returncode,
+            },
+            errors,
+            details,
+        )
 
     @staticmethod
     def _extract_stat(output: str, label: str) -> int:
@@ -619,19 +916,19 @@ class BackupApp:
 
     @staticmethod
     def _write_error_log(log_path: Path, error_details: list[str]) -> None:
-        """Écrit les erreurs et chemins signalés par rsync."""
+        """Écrit les erreurs de copie et les différences de vérification."""
         if error_details:
             lines = [
-                "FICHIERS / ERREURS DE COPIE",
-                "=" * 32,
-                "Les chemins ci-dessous sont ceux indiqués par rsync.",
+                "FICHIERS / ERREURS DE COPIE ET DE VÉRIFICATION",
+                "=" * 48,
+                "Les chemins ci-dessous sont ceux signalés par rsync.",
                 "",
             ]
             for detail in error_details:
-                lines.extend([detail, "-" * 32])
+                lines.extend([detail, "-" * 48])
         else:
             lines = [
-                "Aucune erreur de copie signalée par rsync.",
+                "Aucune erreur de copie ou de vérification signalée.",
             ]
 
         with log_path.open("w", encoding="utf-8") as log_file:
@@ -649,7 +946,14 @@ class BackupApp:
         total_dirs: int,
         total_size: int,
         errors: list[str],
+        verify_after_backup: bool,
+        verification_method: str,
     ) -> None:
+        if verification_method == "checksum":
+            method_label = "Checksum (comparaison du contenu)"
+        else:
+            method_label = "Taille et date"
+
         lines = [
             "RAPPORT DE SAUVEGARDE RSYNC",
             "=" * 32,
@@ -660,11 +964,21 @@ class BackupApp:
             f"Nombre de fichiers transférés : {total_files}",
             f"Nombre de dossiers créés (selon rsync) : {total_dirs}",
             f"Taille transférée : {total_size:,} octets",
+            (
+                "Vérification après sauvegarde : "
+                + ("Activée" if verify_after_backup else "Désactivée")
+            ),
+        ]
+
+        if verify_after_backup:
+            lines.append(f"Méthode de vérification : {method_label}")
+
+        lines.extend([
             f"Nombre d'erreurs : {len(errors)}",
             "",
             "DÉTAIL PAR DOSSIER",
             "-" * 32,
-        ]
+        ])
 
         for result in source_results:
             lines.extend([
@@ -676,13 +990,34 @@ class BackupApp:
                 f"Dossiers créés : {result['directories']}",
                 f"Taille transférée : {result['bytes']:,} octets",
                 "",
+                "SORTIE COMPLÈTE DE RSYNC",
+                "-" * 32,
             ])
 
+            rsync_output = result.get("rsync_output", [])
+            if rsync_output:
+                lines.extend(rsync_output)
+            else:
+                lines.append("(rsync n'a fourni aucune sortie.)")
+
+            verification = result.get("verification", {})
+            if verification.get("enabled"):
+                lines.extend([
+                    "",
+                    f"Vérification : {method_label}",
+                    "Fichiers différents ou manquants : "
+                    f"{verification.get('different', 0)}",
+                    "Code rsync de vérification : "
+                    f"{verification.get('return_code')}",
+                ])
+
+            lines.extend(["", "=" * 72, ""])
+
         if errors:
-            lines.extend(["ERREURS", "-" * 32])
+            lines.extend(["RÉSUMÉ DES ERREURS", "-" * 32])
             lines.extend(f"- {error}" for error in errors)
         else:
-            lines.append("Aucune erreur signalée par rsync.")
+            lines.append("Aucune erreur signalée.")
 
         with log_path.open("w", encoding="utf-8") as log_file:
             log_file.write("\n".join(lines) + "\n")
@@ -699,6 +1034,15 @@ class BackupApp:
                         f"Dossier {index + 1}/{total} : {name}"
                     )
                     self.current_progress["value"] = percent
+
+                elif kind == "verification":
+                    _, index, total, name = event
+                    self.current_label_var.set(
+                        f"Vérification {index + 1}/{total} : {name}"
+                    )
+                    self.status_var.set(
+                        "Vérification des fichiers en cours…"
+                    )
 
                 elif kind == "progress":
                     _, index, total, name, current, overall = event

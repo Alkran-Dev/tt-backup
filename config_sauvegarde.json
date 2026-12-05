@@ -6,8 +6,9 @@
     "/home/alkran/Images",
     "/home/alkran/Documents",
     "/home/alkran/Bureau",
-    "/home/alkran/nas88888888/88888888 - Partage Linux",
-    "/var/www"
+    "/home/alkran/nas88888888/88888888 - Partage Linux"
   ],
-  "destination": "/media/alkran/MacLinux_BCK/#MacLinuxBackUp"
+  "destination": "/media/alkran/MacLinux_BCK/#MacLinuxBackUp",
+  "verify_after_backup": false,
+  "verification_method": "size_date"
 }
