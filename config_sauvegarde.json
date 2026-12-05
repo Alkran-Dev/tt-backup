@@ -1,4 +1,13 @@
 {
-  "sources": [],
-  "destination": ""
+  "sources": [
+    "/home/alkran/Vidéos",
+    "/home/alkran/Téléchargements",
+    "/home/alkran/Musique",
+    "/home/alkran/Images",
+    "/home/alkran/Documents",
+    "/home/alkran/Bureau",
+    "/home/alkran/nas88888888/88888888 - Partage Linux",
+    "/var/www"
+  ],
+  "destination": "/media/alkran/MacLinux_BCK/#MacLinuxBackUp"
 }

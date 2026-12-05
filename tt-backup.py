@@ -1,23 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""
-Interface graphique de sauvegarde avec rsync.
-
-Fonctionnalités :
-- sélection de plusieurs dossiers source ;
-- choix d'un dossier de destination ;
-- mémorisation des paramètres dans config_sauvegarde.json,
-  à côté du script ;
-- création d'un dossier daté pour chaque sauvegarde ;
-- progression du dossier en cours et progression générale ;
-- création d'un rapport texte après la sauvegarde.
-
-Prérequis :
-- Python 3 ;
-- rsync installé et accessible depuis le PATH ;
-- tkinter disponible avec Python.
-"""
+"""Interface graphique de sauvegarde avec rsync."""
 
 from __future__ import annotations
 
@@ -38,13 +22,11 @@ from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "Sauvegarde rsync"
 CONFIG_FILENAME = "config_sauvegarde.json"
-
-# Les pourcentages de rsync sont extraits de sa sortie --info=progress2.
 PROGRESS_RE = re.compile(r"(\d{1,3})%")
 
 
 def script_directory() -> Path:
-    """Retourne le dossier contenant le script, ou le dossier courant."""
+    """Retourne le dossier contenant le script."""
     try:
         return Path(__file__).resolve().parent
     except NameError:
@@ -64,7 +46,6 @@ def load_config() -> dict:
     try:
         with CONFIG_PATH.open("r", encoding="utf-8") as config_file:
             data = json.load(config_file)
-
         return {
             "sources": data.get("sources", []),
             "destination": data.get("destination", ""),
@@ -74,13 +55,10 @@ def load_config() -> dict:
 
 
 def save_config(sources: list[str], destination: str) -> None:
-    """Enregistre la configuration dans le dossier du script."""
-    data = {
-        "sources": sources,
-        "destination": destination,
-    }
-
+    """Enregistre la configuration à côté du script."""
+    data = {"sources": sources, "destination": destination}
     temporary_path = CONFIG_PATH.with_suffix(".tmp")
+
     with temporary_path.open("w", encoding="utf-8") as config_file:
         json.dump(data, config_file, ensure_ascii=False, indent=2)
 
@@ -101,7 +79,7 @@ def format_duration(seconds: float) -> str:
 
 
 def unique_destination_name(parent: Path, folder_name: str) -> str:
-    """Évite d'écraser un dossier si plusieurs sources ont le même nom."""
+    """Évite les collisions si des sources portent le même nom."""
     candidate = folder_name
     number = 2
 
@@ -110,6 +88,24 @@ def unique_destination_name(parent: Path, folder_name: str) -> str:
         number += 1
 
     return candidate
+
+
+def is_rsync_error_line(line: str) -> bool:
+    """Détermine si une ligne de sortie rsync semble signaler une erreur."""
+    text = line.lower()
+    indicators = (
+        "rsync error:",
+        "rsync:",
+        "failed",
+        "failure",
+        "error",
+        "denied",
+        "vanished",
+        "no such file",
+        "cannot",
+        "not found",
+    )
+    return any(indicator in text for indicator in indicators)
 
 
 class BackupApp:
@@ -129,7 +125,6 @@ class BackupApp:
 
         self.events: queue.Queue = queue.Queue()
         self.backup_running = False
-        self.stop_requested = False
 
         self._build_interface()
         self._refresh_sources()
@@ -259,7 +254,9 @@ class BackupApp:
             )
 
     def _add_source(self) -> None:
-        selected = filedialog.askdirectory(title="Sélectionner un dossier source")
+        selected = filedialog.askdirectory(
+            title="Sélectionner un dossier source"
+        )
         if not selected:
             return
 
@@ -285,7 +282,9 @@ class BackupApp:
             title="Sélectionner le dossier de destination"
         )
         if selected:
-            self.destination_var.set(str(Path(selected).expanduser().resolve()))
+            self.destination_var.set(
+                str(Path(selected).expanduser().resolve())
+            )
             self._persist_config()
 
     def _start_backup(self) -> None:
@@ -308,7 +307,10 @@ class BackupApp:
             )
             return
 
-        missing = [source for source in self.sources if not Path(source).is_dir()]
+        missing = [
+            source for source in self.sources
+            if not Path(source).is_dir()
+        ]
         if missing:
             messagebox.showerror(
                 "Dossier source introuvable",
@@ -320,7 +322,7 @@ class BackupApp:
         if shutil.which("rsync") is None:
             messagebox.showerror(
                 "rsync introuvable",
-                "La commande rsync n'a pas été trouvée.\n"
+                "La commande rsync n'a pas été trouvée. "
                 "Installez rsync et vérifiez qu'il est accessible depuis le PATH.",
             )
             return
@@ -330,14 +332,13 @@ class BackupApp:
         except OSError as exc:
             messagebox.showerror(
                 "Destination inaccessible",
-                f"Impossible de créer ou d'ouvrir le dossier de destination :\n{exc}",
+                f"Impossible de créer ou d'ouvrir le dossier :\n{exc}",
             )
             return
 
         self._persist_config()
 
         self.backup_running = True
-        self.stop_requested = False
         self.start_button.configure(state="disabled")
         self.current_progress["value"] = 0
         self.total_progress["value"] = 0
@@ -356,7 +357,10 @@ class BackupApp:
         start_time = time.time()
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         backup_root = Path(destination) / timestamp
+
         errors: list[str] = []
+        error_details: list[str] = []
+        source_results: list[dict] = []
         completed_sources = 0
         total_sources = len(sources)
         total_files = 0
@@ -366,23 +370,28 @@ class BackupApp:
         try:
             backup_root.mkdir(parents=True, exist_ok=False)
         except Exception as exc:
-            self.events.put(("fatal", f"Impossible de créer le dossier de sauvegarde : {exc}"))
+            self.events.put((
+                "fatal",
+                f"Impossible de créer le dossier de sauvegarde : {exc}",
+            ))
             return
 
-        source_results: list[dict] = []
-
         for source_index, source in enumerate(sources):
-            if self.stop_requested:
-                errors.append("Sauvegarde interrompue par l'utilisateur.")
-                break
-
             source_path = Path(source)
             target_name = unique_destination_name(
                 backup_root,
                 source_path.name or "racine",
             )
             target_path = backup_root / target_name
-            target_path.mkdir(parents=True, exist_ok=True)
+
+            try:
+                target_path.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:
+                message = f"Impossible de créer {target_path} : {exc}"
+                errors.append(message)
+                error_details.append(message)
+                completed_sources += 1
+                continue
 
             self.events.put((
                 "source",
@@ -419,12 +428,13 @@ class BackupApp:
                 )
 
                 assert process.stdout is not None
-
-                # rsync actualise sa progression avec des retours chariot.
-                # On lit caractère par caractère pour afficher ces mises à jour.
                 buffer = ""
+
+                # Lecture caractère par caractère pour suivre les retours
+                # chariot de la progression rsync.
                 while True:
                     char = process.stdout.read(1)
+
                     if char == "" and process.poll() is not None:
                         break
                     if char == "":
@@ -433,27 +443,31 @@ class BackupApp:
                     if char in ("\r", "\n"):
                         line = buffer.strip()
                         buffer = ""
-                        if line:
-                            source_output.append(line)
-                            match = PROGRESS_RE.search(line)
-                            if match:
-                                source_percent = max(
-                                    0,
-                                    min(100, int(match.group(1))),
-                                )
-                                overall = (
-                                    (source_index + source_percent / 100)
-                                    / total_sources
-                                    * 100
-                                )
-                                self.events.put((
-                                    "progress",
-                                    source_index,
-                                    total_sources,
-                                    source_path.name or str(source_path),
-                                    source_percent,
-                                    overall,
-                                ))
+
+                        if not line:
+                            continue
+
+                        source_output.append(line)
+                        match = PROGRESS_RE.search(line)
+
+                        if match:
+                            source_percent = max(
+                                0,
+                                min(100, int(match.group(1))),
+                            )
+                            overall = (
+                                (source_index + source_percent / 100)
+                                / total_sources
+                                * 100
+                            )
+                            self.events.put((
+                                "progress",
+                                source_index,
+                                total_sources,
+                                source_path.name or str(source_path),
+                                source_percent,
+                                overall,
+                            ))
                     else:
                         buffer += char
 
@@ -462,22 +476,45 @@ class BackupApp:
 
                 return_code = process.wait()
                 duration = time.time() - source_start
+                output_text = "\n".join(source_output)
 
-                stats = "\n".join(source_output)
-                files = self._extract_stat(stats, "Number of regular files transferred")
-                dirs = self._extract_stat(stats, "Number of created directories")
-                size = self._extract_size(stats)
+                files = self._extract_stat(
+                    output_text,
+                    "Number of regular files transferred",
+                )
+                dirs = self._extract_stat(
+                    output_text,
+                    "Number of created directories",
+                )
+                size = self._extract_size(output_text)
 
                 total_files += files
                 total_dirs += dirs
                 total_size += size
 
-                source_ok = return_code == 0
-                if not source_ok:
+                source_errors = [
+                    line for line in source_output
+                    if is_rsync_error_line(line)
+                ]
+
+                if return_code != 0:
                     errors.append(
-                        f"{source_path}: rsync s'est terminé avec le code "
-                        f"{return_code}."
+                        f"{source_path} : rsync s'est terminé avec le "
+                        f"code {return_code}."
                     )
+
+                    if source_errors:
+                        error_details.extend(
+                            f"Source : {source_path}\n"
+                            f"Message rsync : {line}"
+                            for line in source_errors
+                        )
+                    else:
+                        error_details.append(
+                            f"Source : {source_path}\n"
+                            f"rsync s'est terminé avec le code {return_code}, "
+                            "sans préciser de fichier dans sa sortie."
+                        )
 
                 source_results.append({
                     "source": str(source_path),
@@ -487,7 +524,6 @@ class BackupApp:
                     "files": files,
                     "directories": dirs,
                     "bytes": size,
-                    "output": source_output,
                 })
 
                 completed_sources += 1
@@ -497,12 +533,18 @@ class BackupApp:
                     source_index,
                     total_sources,
                     source_path.name or str(source_path),
-                    100 if source_ok else source_percent,
+                    100 if return_code == 0 else source_percent,
                     overall,
                 ))
 
             except Exception as exc:
-                errors.append(f"{source_path}: {exc}")
+                message = f"{source_path} : {exc}"
+                errors.append(message)
+                error_details.append(
+                    f"Source : {source_path}\n"
+                    f"Erreur : {exc}\n"
+                    f"{traceback.format_exc()}"
+                )
                 source_results.append({
                     "source": str(source_path),
                     "destination": str(target_path),
@@ -511,16 +553,16 @@ class BackupApp:
                     "files": 0,
                     "directories": 0,
                     "bytes": 0,
-                    "output": [traceback.format_exc()],
                 })
                 completed_sources += 1
 
         duration = time.time() - start_time
-        log_path = backup_root / "rapport_sauvegarde.txt"
+        report_path = backup_root / "rapport_sauvegarde.txt"
+        error_log_path = backup_root / "rapport_erreur.log"
 
         try:
             self._write_report(
-                log_path=log_path,
+                log_path=report_path,
                 backup_root=backup_root,
                 started_at=datetime.fromtimestamp(start_time),
                 duration=duration,
@@ -534,10 +576,18 @@ class BackupApp:
         except Exception as exc:
             errors.append(f"Impossible d'écrire le rapport : {exc}")
 
+        try:
+            self._write_error_log(error_log_path, error_details)
+        except Exception as exc:
+            errors.append(
+                f"Impossible d'écrire le journal d'erreurs : {exc}"
+            )
+
         self.events.put((
             "finished",
             str(backup_root),
-            str(log_path),
+            str(report_path),
+            str(error_log_path),
             duration,
             total_files,
             total_dirs,
@@ -558,7 +608,6 @@ class BackupApp:
 
     @staticmethod
     def _extract_size(output: str) -> int:
-        # rsync --stats affiche généralement "Total transferred file size: ..."
         pattern = re.compile(
             r"^\s*Total transferred file size:\s*([\d,]+)\s+bytes",
             re.MULTILINE,
@@ -567,6 +616,26 @@ class BackupApp:
         if not match:
             return 0
         return int(match.group(1).replace(",", ""))
+
+    @staticmethod
+    def _write_error_log(log_path: Path, error_details: list[str]) -> None:
+        """Écrit les erreurs et chemins signalés par rsync."""
+        if error_details:
+            lines = [
+                "FICHIERS / ERREURS DE COPIE",
+                "=" * 32,
+                "Les chemins ci-dessous sont ceux indiqués par rsync.",
+                "",
+            ]
+            for detail in error_details:
+                lines.extend([detail, "-" * 32])
+        else:
+            lines = [
+                "Aucune erreur de copie signalée par rsync.",
+            ]
+
+        with log_path.open("w", encoding="utf-8") as log_file:
+            log_file.write("\n".join(lines) + "\n")
 
     @staticmethod
     def _write_report(
@@ -613,7 +682,7 @@ class BackupApp:
             lines.extend(["ERREURS", "-" * 32])
             lines.extend(f"- {error}" for error in errors)
         else:
-            lines.extend(["Aucune erreur signalée par rsync."])
+            lines.append("Aucune erreur signalée par rsync.")
 
         with log_path.open("w", encoding="utf-8") as log_file:
             log_file.write("\n".join(lines) + "\n")
@@ -634,7 +703,8 @@ class BackupApp:
                 elif kind == "progress":
                     _, index, total, name, current, overall = event
                     self.current_label_var.set(
-                        f"Dossier {index + 1}/{total} : {name} — {current} %"
+                        f"Dossier {index + 1}/{total} : "
+                        f"{name} — {current} %"
                     )
                     self.current_progress["value"] = current
                     self.total_progress["value"] = overall
@@ -653,7 +723,8 @@ class BackupApp:
                     (
                         _,
                         backup_root,
-                        log_path,
+                        report_path,
+                        error_log_path,
                         duration,
                         total_files,
                         total_dirs,
@@ -665,7 +736,19 @@ class BackupApp:
                     self.start_button.configure(state="normal")
                     self.current_progress["value"] = 100
                     self.total_progress["value"] = 100
-                    self.total_label_var.set("Sauvegarde totale : terminée")
+                    self.total_label_var.set(
+                        "Sauvegarde totale : terminée"
+                    )
+
+                    summary = (
+                        f"Durée : {format_duration(duration)}\n\n"
+                        f"Fichiers transférés : {total_files}\n"
+                        f"Dossiers créés : {total_dirs}\n"
+                        f"Taille transférée : {total_size:,} octets\n\n"
+                        f"Emplacement : {backup_root}\n"
+                        f"Rapport : {report_path}\n"
+                        f"Journal des erreurs : {error_log_path}"
+                    )
 
                     if errors:
                         self.status_var.set(
@@ -673,25 +756,15 @@ class BackupApp:
                         )
                         messagebox.showwarning(
                             "Sauvegarde terminée avec des erreurs",
-                            f"La sauvegarde est terminée en "
-                            f"{format_duration(duration)}.\n\n"
-                            f"Fichiers transférés : {total_files}\n"
-                            f"Dossiers créés : {total_dirs}\n"
-                            f"Taille transférée : {total_size:,} octets\n\n"
-                            f"Rapport : {log_path}\n\n"
-                            + "\n".join(errors),
+                            summary + "\n\n" + "\n".join(errors),
                         )
                     else:
-                        self.status_var.set("Sauvegarde terminée avec succès")
+                        self.status_var.set(
+                            "Sauvegarde terminée avec succès"
+                        )
                         messagebox.showinfo(
                             "Sauvegarde terminée",
-                            f"La sauvegarde est terminée en "
-                            f"{format_duration(duration)}.\n\n"
-                            f"Fichiers transférés : {total_files}\n"
-                            f"Dossiers créés : {total_dirs}\n"
-                            f"Taille transférée : {total_size:,} octets\n\n"
-                            f"Emplacement : {backup_root}\n"
-                            f"Rapport : {log_path}",
+                            summary,
                         )
 
         except queue.Empty:
